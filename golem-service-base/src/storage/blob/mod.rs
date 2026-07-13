@@ -28,6 +28,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 
 pub mod fs;
+pub mod gcs;
 pub mod memory;
 pub mod s3;
 pub mod sqlite;

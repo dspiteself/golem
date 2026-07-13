@@ -40,6 +40,7 @@ impl Default for WorkerExecutorClientCacheConfig {
 #[serde(tag = "type", content = "config")]
 pub enum BlobStorageConfig {
     S3(S3BlobStorageConfig),
+    Gcs(GcsBlobStorageConfig),
     LocalFileSystem(LocalFileSystemBlobStorageConfig),
     KVStoreSqlite(KVStoreSqliteBlobStorageConfig),
     Sqlite(DbSqliteConfig),
@@ -52,6 +53,10 @@ impl SafeDisplay for BlobStorageConfig {
         match self {
             BlobStorageConfig::S3(inner) => {
                 let _ = writeln!(&mut result, "S3:");
+                let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
+            }
+            BlobStorageConfig::Gcs(inner) => {
+                let _ = writeln!(&mut result, "GCS:");
                 let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
             }
             BlobStorageConfig::LocalFileSystem(inner) => {
@@ -85,6 +90,10 @@ impl Default for BlobStorageConfig {
 impl BlobStorageConfig {
     pub fn default_s3() -> Self {
         Self::S3(S3BlobStorageConfig::default())
+    }
+
+    pub fn default_gcs() -> Self {
+        Self::Gcs(GcsBlobStorageConfig::default())
     }
 
     pub fn default_local_file_system() -> Self {
@@ -210,6 +219,96 @@ impl Default for S3BlobStorageConfig {
         }
     }
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GcsBlobStorageConfig {
+    pub retries: RetryConfig,
+    pub object_prefix: String,
+    /// Optional path to a service-account JSON key file.
+    pub credentials_path: Option<PathBuf>,
+    /// Optional inline service-account JSON (redacted in SafeDisplay).
+    pub credentials_json: Option<String>,
+    /// Optional custom endpoint (e.g. fake-gcs-server or a private endpoint).
+    pub endpoint_url: Option<String>,
+    /// When true, do not sign requests. Useful for unauthenticated emulators.
+    pub skip_auth: Option<bool>,
+    pub compilation_cache_bucket: String,
+    pub custom_data_bucket: String,
+    pub oplog_payload_bucket: String,
+    pub compressed_oplog_buckets: Vec<String>,
+    pub initial_agent_files_bucket: String,
+    pub components_bucket: String,
+}
+
+impl SafeDisplay for GcsBlobStorageConfig {
+    fn to_safe_string(&self) -> String {
+        let mut result = String::new();
+
+        let _ = writeln!(&mut result, "retries:");
+        let _ = writeln!(&mut result, "{}", self.retries.to_safe_string_indented());
+        let _ = writeln!(&mut result, "object_prefix: {}", self.object_prefix);
+        if let Some(credentials_path) = &self.credentials_path {
+            let _ = writeln!(&mut result, "credentials_path: {credentials_path:?}");
+        }
+        if self.credentials_json.is_some() {
+            let _ = writeln!(&mut result, "credentials_json: ****");
+        }
+        if let Some(endpoint_url) = &self.endpoint_url {
+            let _ = writeln!(&mut result, "endpoint_url: {endpoint_url}");
+        }
+        if let Some(skip_auth) = &self.skip_auth {
+            let _ = writeln!(&mut result, "skip_auth: {skip_auth}");
+        }
+        let _ = writeln!(
+            &mut result,
+            "compilation cache bucket: {}",
+            self.compilation_cache_bucket
+        );
+        let _ = writeln!(
+            &mut result,
+            "custom data bucket: {}",
+            self.custom_data_bucket
+        );
+        let _ = writeln!(
+            &mut result,
+            "oplog payload bucket: {}",
+            self.oplog_payload_bucket
+        );
+        let _ = writeln!(
+            &mut result,
+            "compressed oplog buckets: {:?}",
+            self.compressed_oplog_buckets
+        );
+        let _ = writeln!(
+            &mut result,
+            "initial agent files bucket: {}",
+            self.initial_agent_files_bucket
+        );
+        let _ = writeln!(&mut result, "components bucket: {}", self.components_bucket);
+
+        result
+    }
+}
+
+impl Default for GcsBlobStorageConfig {
+    fn default() -> Self {
+        Self {
+            retries: RetryConfig::max_attempts_3(),
+            object_prefix: "".to_string(),
+            credentials_path: None,
+            credentials_json: None,
+            endpoint_url: None,
+            skip_auth: None,
+            compilation_cache_bucket: "golem-compiled-components".to_string(),
+            custom_data_bucket: "custom-data".to_string(),
+            oplog_payload_bucket: "oplog-payload".to_string(),
+            compressed_oplog_buckets: vec!["oplog-archive-1".to_string()],
+            initial_agent_files_bucket: "golem-initial-agent-files".to_string(),
+            components_bucket: "component-store".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalFileSystemBlobStorageConfig {
     pub root: PathBuf,

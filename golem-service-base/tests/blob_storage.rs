@@ -25,13 +25,15 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::widen_infallible;
-use golem_service_base::config::{S3BlobStorageConfig, S3BlobStorageCredentialsConfig};
+use golem_service_base::config::{
+    GcsBlobStorageConfig, S3BlobStorageConfig, S3BlobStorageCredentialsConfig,
+};
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::replayable_stream::ErasedReplayableStream;
 use golem_service_base::replayable_stream::ReplayableStream;
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
 use golem_service_base::storage::blob::*;
-use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, fs, memory, s3};
+use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, fs, gcs, memory, s3};
 use pretty_assertions::assert_eq;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::fmt::Debug;
@@ -388,6 +390,304 @@ async fn s3_prefixed() -> Arc<dyn GetBlobStorage + Send + Sync> {
     })
 }
 
+struct GcsTest {
+    prefixed: Option<String>,
+}
+
+impl Debug for GcsTest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GcsTest")
+    }
+}
+
+#[async_trait]
+impl GetBlobStorage for GcsTest {
+    async fn get_blob_storage(&self) -> Arc<dyn BlobStorage + Send + Sync> {
+        // Custom image with XML API fixes used by object_store emulator tests
+        // (see fsouza/fake-gcs-server#1164 / tustvold/fake-gcs-server).
+        //
+        // public-host must match the Host header clients send, so pick a free
+        // host port first and map it 1:1 into the container.
+        let container = tryhard::retry_fn(|| async {
+            let host_port = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("Failed to reserve a free port for fake-gcs-server");
+                listener
+                    .local_addr()
+                    .expect("Failed to read reserved port")
+                    .port()
+            };
+            let public_host = format!("localhost:{host_port}");
+            GenericImage::new("tustvold/fake-gcs-server", "latest")
+                .with_wait_for(WaitFor::message_on_stderr("server started at"))
+                .with_mapped_port(host_port, 4443.tcp())
+                .with_cmd([
+                    "-scheme".to_string(),
+                    "http".to_string(),
+                    "-port".to_string(),
+                    "4443".to_string(),
+                    "-backend".to_string(),
+                    "memory".to_string(),
+                    "-public-host".to_string(),
+                    public_host,
+                ])
+                .start()
+                .await
+                .map(|container| (container, host_port))
+        })
+        .retries(5)
+        .exponential_backoff(Duration::from_millis(10))
+        .max_delay(Duration::from_secs(10))
+        .await
+        .expect("Failed to start fake-gcs-server");
+
+        let (container, host_port) = container;
+        let endpoint_url = format!("http://localhost:{host_port}");
+        let config = GcsBlobStorageConfig {
+            retries: Default::default(),
+            object_prefix: self.prefixed.clone().unwrap_or_default(),
+            endpoint_url: Some(endpoint_url.clone()),
+            skip_auth: Some(true),
+            ..std::default::Default::default()
+        };
+        create_gcs_buckets(&endpoint_url, &config).await;
+        let storage = gcs::GcsBlobStorage::new(config)
+            .await
+            .expect("Failed to create GCS blob storage");
+        Arc::new(GcsBlobStorageWithContainer {
+            storage,
+            _container: container,
+        })
+    }
+}
+
+async fn create_gcs_buckets(endpoint_url: &str, config: &GcsBlobStorageConfig) {
+    let client = reqwest::Client::new();
+    let mut buckets = vec![
+        config.compilation_cache_bucket.clone(),
+        config.custom_data_bucket.clone(),
+        config.oplog_payload_bucket.clone(),
+        config.initial_agent_files_bucket.clone(),
+        config.components_bucket.clone(),
+    ];
+    buckets.extend(config.compressed_oplog_buckets.iter().cloned());
+
+    for bucket in buckets {
+        let response = client
+            .post(format!("{endpoint_url}/storage/v1/b"))
+            .header("Content-Type", "application/json")
+            .body(format!(r#"{{"name":"{bucket}"}}"#))
+            .send()
+            .await
+            .expect("Failed to create GCS bucket");
+        assert!(
+            response.status().is_success() || response.status().as_u16() == 409,
+            "Failed to create bucket {bucket}: {}",
+            response.status()
+        );
+    }
+}
+
+struct GcsBlobStorageWithContainer {
+    storage: gcs::GcsBlobStorage,
+    _container: ContainerAsync<GenericImage>,
+}
+
+impl Debug for GcsBlobStorageWithContainer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GcsBlobStorageWithContainer")
+    }
+}
+
+#[async_trait]
+impl BlobStorage for GcsBlobStorageWithContainer {
+    async fn get_raw(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.storage
+            .get_raw(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn get_stream(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Option<BoxStream<'static, Result<Bytes, Error>>>, Error> {
+        self.storage
+            .get_stream(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn get_raw_slice(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.storage
+            .get_raw_slice(target_label, op_label, namespace, path, start, end)
+            .await
+    }
+
+    async fn get_metadata(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Option<BlobMetadata>, Error> {
+        self.storage
+            .get_metadata(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn put_raw(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.storage
+            .put_raw(target_label, op_label, namespace, path, data)
+            .await
+    }
+
+    async fn put_stream(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+        stream: &dyn ErasedReplayableStream<Item = Result<Vec<u8>, Error>, Error = Error>,
+    ) -> Result<(), Error> {
+        self.storage
+            .put_stream(target_label, op_label, namespace, path, stream)
+            .await
+    }
+
+    async fn delete(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<(), Error> {
+        self.storage
+            .delete(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn delete_many(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        paths: &[PathBuf],
+    ) -> Result<(), Error> {
+        self.storage
+            .delete_many(target_label, op_label, namespace, paths)
+            .await
+    }
+
+    async fn create_dir(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<(), Error> {
+        self.storage
+            .create_dir(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn list_dir(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Vec<PathBuf>, Error> {
+        self.storage
+            .list_dir(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn delete_dir(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<bool, Error> {
+        self.storage
+            .delete_dir(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn exists(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<ExistsResult, Error> {
+        self.storage
+            .exists(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn copy(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(), Error> {
+        self.storage
+            .copy(target_label, op_label, namespace, from, to)
+            .await
+    }
+
+    async fn r#move(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(), Error> {
+        self.storage
+            .r#move(target_label, op_label, namespace, from, to)
+            .await
+    }
+}
+
+#[test_dep(scope = PerWorker, tagged_as = "gcs")]
+async fn gcs() -> Arc<dyn GetBlobStorage + Send + Sync> {
+    Arc::new(GcsTest { prefixed: None })
+}
+
+#[test_dep(scope = PerWorker, tagged_as = "gcs_prefixed")]
+async fn gcs_prefixed() -> Arc<dyn GetBlobStorage + Send + Sync> {
+    Arc::new(GcsTest {
+        prefixed: Some("random-prefix".to_string()),
+    })
+}
+
 struct SqliteTest;
 
 impl Debug for SqliteTest {
@@ -447,7 +747,7 @@ fn custom_storage() -> BlobStorageNamespace {
     }
 }
 
-define_matrix_dimension!(storage: Arc<dyn GetBlobStorage + Send + Sync> -> "in_memory", "fs", "s3", "s3_prefixed", "sqlite");
+define_matrix_dimension!(storage: Arc<dyn GetBlobStorage + Send + Sync> -> "in_memory", "fs", "s3", "s3_prefixed", "gcs", "gcs_prefixed", "sqlite");
 define_matrix_dimension!(ns: BlobStorageNamespace -> "cc", "co", "cs");
 
 #[test]

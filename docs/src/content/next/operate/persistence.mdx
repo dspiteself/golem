@@ -14,11 +14,11 @@ The worker executor requires three types of storage backends:
 
 Currently Golem provides the following implementations, configurable through the worker executor's config file:
 
-| Storage type       | Implementations            |
-| ------------------ | -------------------------- |
-| Blob storage       | S3, file system, in-memory |
-| Key-values storage | Redis, in-memory           |
-| Indexed storage    | Redis (streams), in-memory |
+| Storage type       | Implementations                 |
+| ------------------ | ------------------------------- |
+| Blob storage       | S3, GCS, file system, in-memory |
+| Key-values storage | Redis, in-memory                |
+| Indexed storage    | Redis (streams), in-memory      |
 
 ## Compilation cache
 
@@ -80,8 +80,8 @@ Golem implements (partially) the [WASI Blob Store](https://github.com/WebAssembl
 
 ## Adding new storage implementations
 
-The open-source version of Golem can be easily extended to support alternative databases than the built-in Redis and S3 implementations. Take a look at the following traits:
+The open-source version of Golem can be easily extended to support alternative databases than the built-in Redis and S3/GCS implementations. Take a look at the following traits:
 
-- [`BlobStorage`](https://github.com/golemcloud/golem/blob/main/golem-worker-executor-base/src/storage/blob/mod.rs)
-- [`KeyValueStorage`](https://github.com/golemcloud/golem/blob/main/golem-worker-executor-base/src/storage/keyvalue/mod.rs)
-- [`IndexedStorage`](https://github.com/golemcloud/golem/blob/main/golem-worker-executor-base/src/storage/indexed/mod.rs)
+- [`BlobStorage`](https://github.com/golemcloud/golem/blob/main/golem-service-base/src/storage/blob/mod.rs)
+- [`KeyValueStorage`](https://github.com/golemcloud/golem/blob/main/golem-worker-executor/src/storage/keyvalue/mod.rs)
+- [`IndexedStorage`](https://github.com/golemcloud/golem/blob/main/golem-worker-executor/src/storage/indexed/mod.rs)

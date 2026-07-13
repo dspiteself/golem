@@ -605,6 +605,11 @@ async fn make_blob_storage(
                 golem_service_base::storage::blob::s3::S3BlobStorage::new(config.clone()).await;
             Ok(Arc::new(blob_storage))
         }
+        BlobStorageConfig::Gcs(config) => {
+            let blob_storage =
+                golem_service_base::storage::blob::gcs::GcsBlobStorage::new(config.clone()).await?;
+            Ok(Arc::new(blob_storage))
+        }
         BlobStorageConfig::LocalFileSystem(config) => {
             let blob_storage =
                 golem_service_base::storage::blob::fs::FileSystemBlobStorage::new(&config.root)

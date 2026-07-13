@@ -686,6 +686,11 @@ pub async fn create_worker_executor_impl<
 
     let blob_storage: Arc<dyn BlobStorage> = match &golem_config.blob_storage {
         BlobStorageConfig::S3(config) => Arc::new(S3BlobStorage::new(config.clone()).await),
+        BlobStorageConfig::Gcs(config) => Arc::new(
+            golem_service_base::storage::blob::gcs::GcsBlobStorage::new(config.clone())
+                .await
+                .map_err(|err| anyhow!(err))?,
+        ),
         BlobStorageConfig::LocalFileSystem(config) => Arc::new(
             golem_service_base::storage::blob::fs::FileSystemBlobStorage::new(&config.root)
                 .await
