@@ -33,6 +33,7 @@ mod docker;
 pub mod durable_streams_client;
 mod dynamic_span;
 pub mod etcd;
+pub mod gcs;
 pub mod jaeger;
 pub mod otel_collector;
 pub mod rdb;

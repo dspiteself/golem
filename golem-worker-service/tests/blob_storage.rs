@@ -25,12 +25,15 @@ use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{AgentFingerprint, AgentId};
 use golem_common::widen_infallible;
-use golem_service_base::config::{S3BlobStorageConfig, S3BlobStorageCredentialsConfig};
+use golem_service_base::config::{
+    GcsBlobStorageConfig, S3BlobStorageConfig, S3BlobStorageCredentialsConfig,
+};
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::replayable_stream::ReplayableStream;
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
 use golem_service_base::storage::blob::*;
-use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, fs, memory, s3};
+use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, fs, gcs, memory, s3};
+use golem_test_framework::components::gcs::DockerFakeGcs;
 use golem_test_framework::components::s3::{DockerRustFs, S3Server};
 use pretty_assertions::assert_eq;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -52,11 +55,12 @@ trait GetBlobStorage: Debug {
     async fn get_blob_storage(&self) -> TestStorage;
 }
 
-/// The storage of one test, and the RustFS container that the S3 storage uses while the test
+/// The storage of one test, and the container that the S3 or the GCS storage uses while the test
 /// runs.
 struct TestStorage {
     storage: Arc<dyn BlobStorage + Send + Sync>,
     _s3_server: Option<DockerRustFs>,
+    _gcs_server: Option<DockerFakeGcs>,
 }
 
 impl TestStorage {
@@ -64,6 +68,7 @@ impl TestStorage {
         Self {
             storage,
             _s3_server: None,
+            _gcs_server: None,
         }
     }
 }
@@ -179,6 +184,7 @@ impl GetBlobStorage for S3Test {
         TestStorage {
             storage: Arc::new(s3::S3BlobStorage::new(config).await),
             _s3_server: Some(s3_server),
+            _gcs_server: None,
         }
     }
 }
@@ -248,6 +254,90 @@ async fn s3_shared_bucket() -> Arc<dyn GetBlobStorage + Send + Sync> {
 async fn s3_shared_bucket_prefixed() -> Arc<dyn GetBlobStorage + Send + Sync> {
     Arc::new(S3Test {
         prefixed: Some("random-prefix".to_string()),
+        shared_bucket: true,
+    })
+}
+
+/// A GCS storage on a new `fake-gcs-server` container. `shared_bucket` is as in [`S3Test`].
+struct GcsTest {
+    prefixed: Option<String>,
+    shared_bucket: bool,
+}
+
+impl Debug for GcsTest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GcsTest")
+    }
+}
+
+#[async_trait]
+impl GetBlobStorage for GcsTest {
+    async fn get_blob_storage(&self) -> TestStorage {
+        let gcs_server = DockerFakeGcs::new().await;
+
+        let mut config = GcsBlobStorageConfig {
+            object_prefix: self.prefixed.clone().unwrap_or_default(),
+            endpoint_url: Some(gcs_server.endpoint()),
+            compressed_oplog_buckets: vec![
+                "oplog-archive-1".to_string(),
+                "oplog-archive-2".to_string(),
+            ],
+            ..std::default::Default::default()
+        };
+        if self.shared_bucket {
+            let bucket = "golem".to_string();
+            config.namespace_prefixes = true;
+            config.compilation_cache_bucket = bucket.clone();
+            config.custom_data_bucket = bucket.clone();
+            config.oplog_payload_bucket = bucket.clone();
+            config.compressed_oplog_buckets = vec![bucket.clone(), bucket.clone()];
+            config.initial_agent_files_bucket = bucket.clone();
+            config.components_bucket = bucket.clone();
+            config.filesystem_snapshots_bucket = bucket;
+        }
+        config.validate().unwrap();
+        let buckets = [
+            &config.compilation_cache_bucket,
+            &config.custom_data_bucket,
+            &config.oplog_payload_bucket,
+            &config.initial_agent_files_bucket,
+            &config.components_bucket,
+            &config.filesystem_snapshots_bucket,
+        ]
+        .into_iter()
+        .chain(&config.compressed_oplog_buckets)
+        .collect::<BTreeSet<_>>();
+        for bucket in buckets {
+            gcs_server.create_bucket(bucket).await;
+        }
+        TestStorage {
+            storage: Arc::new(gcs::GcsBlobStorage::new(config).await.unwrap()),
+            _s3_server: None,
+            _gcs_server: Some(gcs_server),
+        }
+    }
+}
+
+#[test_dep(scope = PerWorker, tagged_as = "gcs")]
+async fn gcs() -> Arc<dyn GetBlobStorage + Send + Sync> {
+    Arc::new(GcsTest {
+        prefixed: None,
+        shared_bucket: false,
+    })
+}
+
+#[test_dep(scope = PerWorker, tagged_as = "gcs_prefixed")]
+async fn gcs_prefixed() -> Arc<dyn GetBlobStorage + Send + Sync> {
+    Arc::new(GcsTest {
+        prefixed: Some("random-prefix".to_string()),
+        shared_bucket: false,
+    })
+}
+
+#[test_dep(scope = PerWorker, tagged_as = "gcs_shared_bucket")]
+async fn gcs_shared_bucket() -> Arc<dyn GetBlobStorage + Send + Sync> {
+    Arc::new(GcsTest {
+        prefixed: None,
         shared_bucket: true,
     })
 }
@@ -342,12 +432,12 @@ fn filesystem_snapshots_of(
 
 // The in-memory backend stands in for S3 in the tests of other crates, and a deployment can keep
 // its blobs on any of the backends, so every backend must give the same answer.
-define_matrix_dimension!(storage: Arc<dyn GetBlobStorage + Send + Sync> -> "in_memory", "fs", "s3", "s3_prefixed", "sqlite");
+define_matrix_dimension!(storage: Arc<dyn GetBlobStorage + Send + Sync> -> "in_memory", "fs", "s3", "s3_prefixed", "gcs", "gcs_prefixed", "sqlite");
 define_matrix_dimension!(ns: BlobStorageNamespace -> "cc", "co", "cs");
-define_matrix_dimension!(s3_storage: Arc<dyn GetBlobStorage + Send + Sync> -> "s3", "s3_prefixed", "s3_shared_bucket");
+define_matrix_dimension!(s3_storage: Arc<dyn GetBlobStorage + Send + Sync> -> "s3", "s3_prefixed", "s3_shared_bucket", "gcs", "gcs_shared_bucket");
 // The separation of the namespaces must hold on every backend, and on S3 with a bucket of each
 // namespace and with one bucket of all namespaces.
-define_matrix_dimension!(layout_storage: Arc<dyn GetBlobStorage + Send + Sync> -> "in_memory", "fs", "s3", "s3_shared_bucket", "s3_shared_bucket_prefixed", "sqlite");
+define_matrix_dimension!(layout_storage: Arc<dyn GetBlobStorage + Send + Sync> -> "in_memory", "fs", "s3", "s3_shared_bucket", "s3_shared_bucket_prefixed", "gcs", "gcs_shared_bucket", "sqlite");
 
 /// The paths that are at the root of a namespace, because none of them has a name in it.
 const ROOT_PATHS: [&str; 4] = ["", ".", "./", "././"];
@@ -365,6 +455,15 @@ async fn s3_list_blobs_below_ignores_directory_markers(
 #[test_r::timeout("120s")]
 async fn prefixed_s3_list_blobs_below_ignores_directory_markers(
     #[tagged_as("s3_prefixed")] test: &Arc<dyn GetBlobStorage + Send + Sync>,
+    #[tagged_as("cs")] namespace: &BlobStorageNamespace,
+) {
+    test_s3_list_blobs_below_ignores_directory_markers(test, namespace).await;
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn gcs_list_blobs_below_ignores_directory_markers(
+    #[tagged_as("gcs")] test: &Arc<dyn GetBlobStorage + Send + Sync>,
     #[tagged_as("cs")] namespace: &BlobStorageNamespace,
 ) {
     test_s3_list_blobs_below_ignores_directory_markers(test, namespace).await;
@@ -2279,6 +2378,53 @@ async fn s3_copy_handles_reserved_characters_in_source_key(
     let copied = storage
         .get_raw(
             "s3_copy_handles_reserved_characters_in_source_key",
+            "get-raw",
+            namespace.clone(),
+            to,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(copied, Some(payload));
+}
+
+#[test]
+#[tracing::instrument]
+async fn gcs_copy_handles_reserved_characters_in_source_key(
+    #[tagged_as("gcs")] test: &Arc<dyn GetBlobStorage + Send + Sync>,
+    #[dimension(ns)] namespace: &BlobStorageNamespace,
+) {
+    let storage = test.get_blob_storage().await;
+
+    let from = Path::new("dir with spaces/source #file?.txt");
+    let to = Path::new("target/renamed.txt");
+    let payload = Bytes::from("copy-payload").to_vec();
+
+    storage
+        .put_raw(
+            "gcs_copy_handles_reserved_characters_in_source_key",
+            "put-raw",
+            namespace.clone(),
+            from,
+            &payload,
+        )
+        .await
+        .unwrap();
+
+    storage
+        .copy(
+            "gcs_copy_handles_reserved_characters_in_source_key",
+            "copy",
+            namespace.clone(),
+            from,
+            to,
+        )
+        .await
+        .unwrap();
+
+    let copied = storage
+        .get_raw(
+            "gcs_copy_handles_reserved_characters_in_source_key",
             "get-raw",
             namespace.clone(),
             to,
@@ -5546,6 +5692,8 @@ async fn the_backends_give_the_same_answers(
     #[tagged_as("fs")] fs: &Arc<dyn GetBlobStorage + Send + Sync>,
     #[tagged_as("s3")] s3: &Arc<dyn GetBlobStorage + Send + Sync>,
     #[tagged_as("s3_prefixed")] s3_prefixed: &Arc<dyn GetBlobStorage + Send + Sync>,
+    #[tagged_as("gcs")] gcs: &Arc<dyn GetBlobStorage + Send + Sync>,
+    #[tagged_as("gcs_prefixed")] gcs_prefixed: &Arc<dyn GetBlobStorage + Send + Sync>,
     #[tagged_as("sqlite")] sqlite: &Arc<dyn GetBlobStorage + Send + Sync>,
 ) {
     let reference = probe_the_backend_in_namespaces(in_memory).await;
@@ -5554,6 +5702,8 @@ async fn the_backends_give_the_same_answers(
         ("fs", fs),
         ("s3", s3),
         ("s3_prefixed", s3_prefixed),
+        ("gcs", gcs),
+        ("gcs_prefixed", gcs_prefixed),
         ("sqlite", sqlite),
     ] {
         let answers = probe_the_backend_in_namespaces(test).await;
@@ -5576,4 +5726,42 @@ async fn the_backends_give_the_same_answers(
         "the backends disagree:\n{}",
         differences.join("\n")
     );
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn gcs_refuses_a_control_character_and_a_bucket_that_is_not_there(
+    #[tagged_as("gcs")] test: &Arc<dyn GetBlobStorage + Send + Sync>,
+    #[tagged_as("cs")] namespace: &BlobStorageNamespace,
+) {
+    let storage = test.get_blob_storage().await;
+    let error = storage
+        .put_raw(
+            "gcs_refuses",
+            "put",
+            namespace.clone(),
+            Path::new("a\nb"),
+            b"x",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(BlobFailure::of(&error), BlobFailure::Permanent);
+
+    let server = DockerFakeGcs::new().await;
+    let without_buckets = gcs::GcsBlobStorage::new(GcsBlobStorageConfig {
+        endpoint_url: Some(server.endpoint()),
+        ..std::default::Default::default()
+    })
+    .await
+    .unwrap();
+    without_buckets
+        .put_raw(
+            "gcs_refuses",
+            "put",
+            namespace.clone(),
+            Path::new("a"),
+            b"x",
+        )
+        .await
+        .unwrap_err();
 }

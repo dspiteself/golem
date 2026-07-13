@@ -19,7 +19,7 @@ Currently Golem provides the following implementations, configurable through the
 
 | Storage type | Implementations |
 | --- | --- |
-| Blob storage | S3, file system, SQLite, in-memory |
+| Blob storage | S3, GCS, file system, SQLite, in-memory |
 | Key-value storage | Redis, PostgreSQL, SQLite, multi-SQLite, namespace-routed, in-memory |
 | Indexed storage | Redis, PostgreSQL, SQLite, multi-SQLite, in-memory |
 | Scheduler storage | PostgreSQL, SQLite, in-memory |
@@ -82,6 +82,27 @@ To give a service access to one kind of blob only, use a policy on its key prefi
 <Callout type="warning">
   The two layouts give different keys to the same blob. Golem does not move the objects when `namespace_prefixes` changes, and it does not read the keys of the other layout. Choose the setting before the first start of a deployment and do not change it later.
 </Callout>
+
+## Blob storage on Google Cloud Storage
+
+With `type = "Gcs"`, the blob storage keeps the blobs in Google Cloud Storage (GCS). The bucket settings, `object_prefix`, `namespace_prefixes` and the layout of the keys are the same as [on S3](#blob-storage-on-s3), and so is the rule for [one bucket for all blobs](#one-bucket-for-all-blobs). The services do not create buckets.
+
+```toml
+[blob_storage]
+type = "Gcs"
+
+[blob_storage.config]
+credentials_path = "/path/to/service-account.json"
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `credentials_path` | The path of a service account key file |
+| `credentials_json` | The content of a service account key file |
+| `endpoint_url` | Another endpoint, for example of an emulator |
+| `skip_auth` | Send requests without credentials. The default is `true` when `endpoint_url` is set without credentials, and `false` otherwise |
+
+Without `credentials_path` and `credentials_json`, the services use the [application default credentials](https://cloud.google.com/docs/authentication/application-default-credentials).
 
 ## Compilation cache
 
@@ -149,11 +170,11 @@ Golem implements (partially) the [WASI Blob Store](https://github.com/WebAssembl
 
 An account's blob storage quota applies only to data that agents write through the WASI Blob Store API. Internal blobs such as oplog payloads, compilation caches, initial agent files, components, and snapshots do not consume this quota.
 
-Worker executors enforce the quota from their last known account balance and send net byte changes to the registry service. Concurrent executors can each spend the same stale remaining balance before their next usage update, so a distributed deployment can temporarily exceed the configured limit. S3 deployments correct accounting drift by comparing the recorded total with the physical objects. Reconciliation runs in the background when a resource-limit read or usage update observes that the reconciliation interval has elapsed; it is not a periodic timer. Consequently, an idle account is corrected only after its next such activity, and a delta that overlaps a sweep can require the next successful sweep to converge.
+Worker executors enforce the quota from their last known account balance and send net byte changes to the registry service. Concurrent executors can each spend the same stale remaining balance before their next usage update, so a distributed deployment can temporarily exceed the configured limit. S3 and GCS deployments correct accounting drift by comparing the recorded total with the physical objects. Reconciliation runs in the background when a resource-limit read or usage update observes that the reconciliation interval has elapsed; it is not a periodic timer. Consequently, an idle account is corrected only after its next such activity, and a delta that overlaps a sweep can require the next successful sweep to converge.
 
-For reconciliation to be accurate, registry services and worker executors must use the same S3 endpoint, `custom_data_bucket`, `object_prefix`, and `namespace_prefixes`. With `namespace_prefixes = false`, the services refuse to start when `custom_data_bucket` names the bucket of another setting, even when filesystem snapshots are disabled, because the keys of the two namespaces can otherwise be the same. This check keeps the blobs of other namespaces, such as filesystem snapshots, out of the account's blob storage quota. With `namespace_prefixes = true`, the keys of the custom data have their own prefix, so the custom-data bucket can be the bucket of all blobs (see [One bucket for all blobs](#one-bucket-for-all-blobs)).
+For reconciliation to be accurate, registry services and worker executors must use the same S3 or GCS endpoint, `custom_data_bucket`, `object_prefix`, and `namespace_prefixes`. With `namespace_prefixes = false`, the services refuse to start when `custom_data_bucket` names the bucket of another setting, even when filesystem snapshots are disabled, because the keys of the two namespaces can otherwise be the same. This check keeps the blobs of other namespaces, such as filesystem snapshots, out of the account's blob storage quota. With `namespace_prefixes = true`, the keys of the custom data have their own prefix, so the custom-data bucket can be the bucket of all blobs (see [One bucket for all blobs](#one-bucket-for-all-blobs)).
 
-Blob mutations and usage reporting are not atomic. An executor crash can lose usage changes that have not reached the registry. Automatic physical reconciliation is enabled only for S3. Filesystem and SQLite deployments enforce quotas using incrementally reported usage, but crash-induced accounting drift can persist indefinitely, including undercounting that permits further writes beyond the configured limit.
+Blob mutations and usage reporting are not atomic. An executor crash can lose usage changes that have not reached the registry. Automatic physical reconciliation is enabled only for S3 and GCS. Filesystem and SQLite deployments enforce quotas using incrementally reported usage, but crash-induced accounting drift can persist indefinitely, including undercounting that permits further writes beyond the configured limit.
 
 ## Adding new storage implementations
 

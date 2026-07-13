@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use typed_path::{Utf8UnixComponent, Utf8UnixPath, Utf8UnixPathBuf};
 
 pub mod fs;
+pub mod gcs;
 pub mod memory;
 pub mod s3;
 pub mod sqlite;
@@ -1544,9 +1545,13 @@ pub enum BlobNameError {
     /// The object key has `length` bytes of UTF-8, which is more than `max`, the largest
     /// number of bytes that S3 accepts in an object key. S3 rejects such a key.
     #[error(
-        "the object key of the blob name has {length} bytes of UTF-8, and S3 accepts at most {max}; the key holds the namespace prefix before the name"
+        "the object key of the blob name has {length} bytes of UTF-8, and the object store accepts at most {max}; the key holds the namespace prefix before the name"
     )]
     TooLong { length: usize, max: usize },
+    /// The GCS backend cannot send the object key: `object_store`, the client of that backend,
+    /// refuses a key with an ASCII control character.
+    #[error("the object key {key:?} has a control character, which the GCS backend cannot use")]
+    NotAnObjectKey { key: String },
     /// The blob name has a NUL byte. MinIO rejects an object key with such a byte, and the
     /// filesystem backend cannot write a name with it either.
     #[error("the blob name has a NUL byte")]

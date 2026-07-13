@@ -201,6 +201,7 @@ nonzero_ext = "0.3.0"
 num-bigint = "0.4"
 num-traits = "0.2.19"
 oauth2 = { version = "5.0.0", default-features = false }
+object_store = { version = "0.14.0", default-features = false, features = ["gcp"] }
 once_cell = "1.21.0"
 openapiv3 = "=2.0.0"
 openidconnect = "4.0.1"
