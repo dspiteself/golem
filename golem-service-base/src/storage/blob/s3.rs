@@ -173,7 +173,7 @@ const NO_SUCH_BUCKET_CODE: &str = "NoSuchBucket";
 /// same answer, except for the statuses of [`RETRIABLE_CLIENT_ERROR_STATUSES`] and the codes of
 /// [`RETRIABLE_SERVICE_ERROR_CODES`], which ask for one more attempt. A 5xx reports a fault of the
 /// server and is not a refusal, and neither is any other status.
-fn refusal_of(status: u16, code: Option<&str>) -> Option<BlobRefusal> {
+pub(super) fn refusal_of(status: u16, code: Option<&str>) -> Option<BlobRefusal> {
     let refused = (CLIENT_ERROR..SERVER_ERROR).contains(&status)
         && !RETRIABLE_CLIENT_ERROR_STATUSES.contains(&status)
         && !RETRIABLE_SERVICE_ERROR_CODES.contains(&code.unwrap_or_default());
@@ -494,7 +494,7 @@ impl S3BlobStorage {
     /// Gives the key prefix of the namespace in its own bucket, without the object prefix. It does
     /// not name the kind of the namespace, and the prefix of a compressed oplog does not hold its
     /// level, so two namespaces can share a prefix when they share a bucket.
-    fn bucket_prefix_of(namespace: &BlobStorageNamespace) -> String {
+    pub(super) fn bucket_prefix_of(namespace: &BlobStorageNamespace) -> String {
         match namespace {
             BlobStorageNamespace::CompilationCache { environment_id }
             | BlobStorageNamespace::CustomStorage { environment_id }
@@ -573,13 +573,13 @@ impl S3BlobStorage {
     /// that looks for a directory reads the error as "this directory has no marker object"
     /// (`exists`, `get_metadata`), and only the caller that writes the marker gives the error
     /// to the guest (`create_dir`).
-    fn dir_marker_key_of(key: &str) -> Result<String, BlobNameError> {
+    pub(super) fn dir_marker_key_of(key: &str) -> Result<String, BlobNameError> {
         Self::checked_length(format!("{key}/{DIR_MARKER}"))
     }
 
     /// Tells if the object key is the key of the marker object that `create_dir` writes for a
     /// directory (`dir_marker_key_of`).
-    fn is_dir_marker(key: &str) -> bool {
+    pub(super) fn is_dir_marker(key: &str) -> bool {
         key.rsplit('/').next() == Some(DIR_MARKER)
     }
 
@@ -590,7 +590,11 @@ impl S3BlobStorage {
     /// directory lists the path of that directory, and every other key below lists nothing. The
     /// keys are read at `/` only, on every host, so a `\` is a character of a name. A key that
     /// ends with `/`, which other S3 tools write for a directory, lists the path without the `/`.
-    fn listed_path(namespace_root: &str, directory_key: &str, object_key: &str) -> Option<PathBuf> {
+    pub(super) fn listed_path(
+        namespace_root: &str,
+        directory_key: &str,
+        object_key: &str,
+    ) -> Option<PathBuf> {
         let directory_key = directory_key.trim_end_matches('/');
         let object_key = object_key.trim_end_matches('/');
         let is_dir_marker = Self::is_dir_marker(object_key);
@@ -619,7 +623,7 @@ impl S3BlobStorage {
     /// to the full key, so an `object_prefix` of the configuration gets them too. The length is
     /// the rule of this backend alone: S3 measures the full key, and only this backend builds
     /// it.
-    fn checked_key(key: String) -> Result<String, BlobNameError> {
+    pub(super) fn checked_key(key: String) -> Result<String, BlobNameError> {
         check_blob_name(&key)?;
         Self::checked_length(key)
     }

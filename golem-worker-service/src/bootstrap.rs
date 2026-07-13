@@ -53,8 +53,8 @@ use golem_service_base::grpc::client::MultiTargetGrpcClient;
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use golem_service_base::service::routing_table::RoutingTableService;
 use golem_service_base::storage::blob::{
-    BlobStorage, fs::FileSystemBlobStorage, memory::InMemoryBlobStorage, s3::S3BlobStorage,
-    sqlite::SqliteBlobStorage,
+    BlobStorage, fs::FileSystemBlobStorage, gcs::GcsBlobStorage, memory::InMemoryBlobStorage,
+    s3::S3BlobStorage, sqlite::SqliteBlobStorage,
 };
 use std::sync::Arc;
 use tonic::codec::CompressionEncoding;
@@ -92,6 +92,7 @@ impl Services {
         config.blob_storage.validate()?;
         let blob_storage: Arc<dyn BlobStorage> = match &config.blob_storage {
             BlobStorageConfig::S3(config) => Arc::new(S3BlobStorage::new(config.clone()).await),
+            BlobStorageConfig::Gcs(config) => Arc::new(GcsBlobStorage::new(config.clone()).await?),
             BlobStorageConfig::LocalFileSystem(config) => {
                 Arc::new(FileSystemBlobStorage::new(&config.root).await?)
             }

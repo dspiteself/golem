@@ -268,11 +268,13 @@ impl Services {
             repos.account_resource_override_repo.clone(),
             account_service.clone(),
         ));
-        // Distributed registry and executor services are guaranteed to share the S3 namespace.
+        // Distributed registry and executor services are guaranteed to share the S3 or GCS namespace.
         // Process-local and filesystem backends may point at different storage, where a sweep
         // would incorrectly replace valid incremental usage with zero.
-        let blob_storage_reconciliation_enabled =
-            matches!(&config.blob_storage, BlobStorageConfig::S3(_));
+        let blob_storage_reconciliation_enabled = matches!(
+            &config.blob_storage,
+            BlobStorageConfig::S3(_) | BlobStorageConfig::Gcs(_)
+        );
         let account_usage_service = Arc::new(AccountUsageService::new(
             repos.account_usage_repo,
             account_service.clone(),
@@ -836,6 +838,11 @@ async fn make_blob_storage(
         BlobStorageConfig::S3(config) => {
             let blob_storage =
                 golem_service_base::storage::blob::s3::S3BlobStorage::new(config.clone()).await;
+            Ok(Arc::new(blob_storage))
+        }
+        BlobStorageConfig::Gcs(config) => {
+            let blob_storage =
+                golem_service_base::storage::blob::gcs::GcsBlobStorage::new(config.clone()).await?;
             Ok(Arc::new(blob_storage))
         }
         BlobStorageConfig::LocalFileSystem(config) => {

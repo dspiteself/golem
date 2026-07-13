@@ -132,14 +132,24 @@ impl Default for ServerConfig {
 
 impl HasConfigExamples<ServerConfig> for ServerConfig {
     fn examples() -> Vec<ConfigExample<Self>> {
-        vec![(
-            "with s3 blob storage and disabled compiled component service",
-            Self {
-                blob_storage: BlobStorageConfig::default_s3(),
-                compiled_component_service: CompiledComponentServiceConfig::disabled(),
-                ..Self::default()
-            },
-        )]
+        vec![
+            (
+                "with s3 blob storage and disabled compiled component service",
+                Self {
+                    blob_storage: BlobStorageConfig::default_s3(),
+                    compiled_component_service: CompiledComponentServiceConfig::disabled(),
+                    ..Self::default()
+                },
+            ),
+            (
+                "with gcs blob storage and disabled compiled component service",
+                Self {
+                    blob_storage: BlobStorageConfig::default_gcs(),
+                    compiled_component_service: CompiledComponentServiceConfig::disabled(),
+                    ..Self::default()
+                },
+            ),
+        ]
     }
 }
 

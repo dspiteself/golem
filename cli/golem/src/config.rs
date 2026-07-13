@@ -477,7 +477,7 @@ impl GolemServerConfig {
             BlobStorageConfig::LocalFileSystem(config) => inside(&config.root),
             BlobStorageConfig::Sqlite(sqlite) => sqlite_inside(sqlite),
             BlobStorageConfig::KVStoreSqlite(_) | BlobStorageConfig::InMemory(_) => true,
-            BlobStorageConfig::S3(_) => false,
+            BlobStorageConfig::S3(_) | BlobStorageConfig::Gcs(_) => false,
         };
 
         let stores = [

@@ -544,6 +544,17 @@ impl HasConfigExamples<GolemConfig> for GolemConfig {
                 },
             ),
             (
+                "with redis indexed_storage and gcs blob storage",
+                Self {
+                    key_value_storage: KeyValueStorageConfig::InMemory(
+                        KeyValueStorageInMemoryConfig {},
+                    ),
+                    indexed_storage: IndexedStorageConfig::Redis(RedisConfig::default()),
+                    blob_storage: BlobStorageConfig::default_gcs(),
+                    ..Self::default()
+                },
+            ),
+            (
                 "with dual-stack listeners and an advertised executor address",
                 Self {
                     bind_address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),

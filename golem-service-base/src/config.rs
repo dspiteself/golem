@@ -39,6 +39,7 @@ impl Default for WorkerExecutorClientCacheConfig {
 #[serde(tag = "type", content = "config")]
 pub enum BlobStorageConfig {
     S3(S3BlobStorageConfig),
+    Gcs(GcsBlobStorageConfig),
     LocalFileSystem(LocalFileSystemBlobStorageConfig),
     KVStoreSqlite(KVStoreSqliteBlobStorageConfig),
     Sqlite(DbSqliteConfig),
@@ -51,6 +52,10 @@ impl SafeDisplay for BlobStorageConfig {
         match self {
             BlobStorageConfig::S3(inner) => {
                 let _ = writeln!(&mut result, "S3:");
+                let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
+            }
+            BlobStorageConfig::Gcs(inner) => {
+                let _ = writeln!(&mut result, "GCS:");
                 let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
             }
             BlobStorageConfig::LocalFileSystem(inner) => {
@@ -83,14 +88,22 @@ impl Default for BlobStorageConfig {
 
 impl BlobStorageConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
-        if let Self::S3(config) = self {
-            config.validate()?;
+        match self {
+            Self::S3(config) => config.validate(),
+            Self::Gcs(config) => config.validate(),
+            Self::LocalFileSystem(_)
+            | Self::KVStoreSqlite(_)
+            | Self::Sqlite(_)
+            | Self::InMemory(_) => Ok(()),
         }
-        Ok(())
     }
 
     pub fn default_s3() -> Self {
         Self::S3(S3BlobStorageConfig::default())
+    }
+
+    pub fn default_gcs() -> Self {
+        Self::Gcs(GcsBlobStorageConfig::default())
     }
 
     pub fn default_local_file_system() -> Self {
@@ -165,50 +178,49 @@ impl S3BlobStorageConfig {
         if self.namespace_prefixes {
             return Ok(());
         }
-        let mut settings_by_bucket = HashMap::new();
-        for (setting, bucket) in self.bucket_settings() {
-            if let Some(other) = settings_by_bucket.insert(bucket, setting.clone()) {
-                anyhow::bail!(
-                    "blob_storage.config.{other} and blob_storage.config.{setting} both name the bucket \"{bucket}\": give each of them its own bucket, or enable blob_storage.config.namespace_prefixes"
-                );
-            }
-        }
-        Ok(())
+        refuse_shared_buckets(
+            [
+                ("compilation_cache_bucket", &self.compilation_cache_bucket),
+                ("custom_data_bucket", &self.custom_data_bucket),
+                ("oplog_payload_bucket", &self.oplog_payload_bucket),
+                (
+                    "initial_agent_files_bucket",
+                    &self.initial_agent_files_bucket,
+                ),
+                ("components_bucket", &self.components_bucket),
+                (
+                    "filesystem_snapshots_bucket",
+                    &self.filesystem_snapshots_bucket,
+                ),
+            ],
+            &self.compressed_oplog_buckets,
+        )
     }
+}
 
-    /// Gives the name of each bucket setting, with the bucket that it names. The entries of
-    /// `compressed_oplog_buckets` have the index of their level in the name.
-    fn bucket_settings(&self) -> Vec<(String, &str)> {
-        let mut settings: Vec<(String, &str)> = [
-            ("compilation_cache_bucket", &self.compilation_cache_bucket),
-            ("custom_data_bucket", &self.custom_data_bucket),
-            ("oplog_payload_bucket", &self.oplog_payload_bucket),
-            (
-                "initial_agent_files_bucket",
-                &self.initial_agent_files_bucket,
-            ),
-            ("components_bucket", &self.components_bucket),
-            (
-                "filesystem_snapshots_bucket",
-                &self.filesystem_snapshots_bucket,
-            ),
-        ]
+/// Gives an error when two bucket settings name the same bucket. The entries of
+/// `compressed_oplog_buckets` have the index of their level in the name.
+fn refuse_shared_buckets(
+    settings: [(&str, &String); 6],
+    compressed_oplog_buckets: &[String],
+) -> anyhow::Result<()> {
+    let levels = compressed_oplog_buckets
+        .iter()
+        .enumerate()
+        .map(|(level, bucket)| (format!("compressed_oplog_buckets[{level}]"), bucket));
+    let settings = settings
         .into_iter()
-        .map(|(setting, bucket)| (setting.to_string(), bucket.as_str()))
-        .collect();
-        settings.extend(
-            self.compressed_oplog_buckets
-                .iter()
-                .enumerate()
-                .map(|(level, bucket)| {
-                    (
-                        format!("compressed_oplog_buckets[{level}]"),
-                        bucket.as_str(),
-                    )
-                }),
-        );
-        settings
+        .map(|(setting, bucket)| (setting.to_string(), bucket));
+
+    let mut settings_by_bucket = HashMap::new();
+    for (setting, bucket) in settings.chain(levels) {
+        if let Some(other) = settings_by_bucket.insert(bucket, setting.clone()) {
+            anyhow::bail!(
+                "blob_storage.config.{other} and blob_storage.config.{setting} both name the bucket \"{bucket}\": give each of them its own bucket, or enable blob_storage.config.namespace_prefixes"
+            );
+        }
     }
+    Ok(())
 }
 
 impl SafeDisplay for S3BlobStorageConfig {
@@ -290,6 +302,141 @@ impl Default for S3BlobStorageConfig {
         }
     }
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GcsBlobStorageConfig {
+    pub retries: RetryConfig,
+    pub object_prefix: String,
+    /// Puts a segment that names the namespace at the start of each object key, as
+    /// `namespace_prefixes` of [`S3BlobStorageConfig`] does, so that all namespaces can share one
+    /// bucket.
+    #[serde(default)]
+    pub namespace_prefixes: bool,
+    /// Optional path to a service-account JSON key file.
+    pub credentials_path: Option<PathBuf>,
+    /// Optional inline service-account JSON (redacted in SafeDisplay).
+    pub credentials_json: Option<String>,
+    /// Optional custom endpoint (e.g. fake-gcs-server or a private endpoint).
+    pub endpoint_url: Option<String>,
+    /// When true, do not sign requests. Useful for unauthenticated emulators.
+    pub skip_auth: Option<bool>,
+    pub compilation_cache_bucket: String,
+    pub custom_data_bucket: String,
+    pub oplog_payload_bucket: String,
+    pub compressed_oplog_buckets: Vec<String>,
+    pub initial_agent_files_bucket: String,
+    pub components_bucket: String,
+    pub filesystem_snapshots_bucket: String,
+}
+
+impl GcsBlobStorageConfig {
+    /// Without `namespace_prefixes`, refuses two bucket settings that name the same bucket. The
+    /// keys of two namespaces, or of two levels of the compressed oplog, can then be the same.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.namespace_prefixes {
+            return Ok(());
+        }
+        refuse_shared_buckets(
+            [
+                ("compilation_cache_bucket", &self.compilation_cache_bucket),
+                ("custom_data_bucket", &self.custom_data_bucket),
+                ("oplog_payload_bucket", &self.oplog_payload_bucket),
+                (
+                    "initial_agent_files_bucket",
+                    &self.initial_agent_files_bucket,
+                ),
+                ("components_bucket", &self.components_bucket),
+                (
+                    "filesystem_snapshots_bucket",
+                    &self.filesystem_snapshots_bucket,
+                ),
+            ],
+            &self.compressed_oplog_buckets,
+        )
+    }
+}
+
+impl SafeDisplay for GcsBlobStorageConfig {
+    fn to_safe_string(&self) -> String {
+        let mut result = String::new();
+
+        let _ = writeln!(&mut result, "retries:");
+        let _ = writeln!(&mut result, "{}", self.retries.to_safe_string_indented());
+        let _ = writeln!(&mut result, "object_prefix: {}", self.object_prefix);
+        let _ = writeln!(
+            &mut result,
+            "namespace_prefixes: {}",
+            self.namespace_prefixes
+        );
+        if let Some(credentials_path) = &self.credentials_path {
+            let _ = writeln!(&mut result, "credentials_path: {credentials_path:?}");
+        }
+        if self.credentials_json.is_some() {
+            let _ = writeln!(&mut result, "credentials_json: ****");
+        }
+        if let Some(endpoint_url) = &self.endpoint_url {
+            let _ = writeln!(&mut result, "endpoint_url: {endpoint_url}");
+        }
+        if let Some(skip_auth) = &self.skip_auth {
+            let _ = writeln!(&mut result, "skip_auth: {skip_auth}");
+        }
+        let _ = writeln!(
+            &mut result,
+            "compilation cache bucket: {}",
+            self.compilation_cache_bucket
+        );
+        let _ = writeln!(
+            &mut result,
+            "custom data bucket: {}",
+            self.custom_data_bucket
+        );
+        let _ = writeln!(
+            &mut result,
+            "oplog payload bucket: {}",
+            self.oplog_payload_bucket
+        );
+        let _ = writeln!(
+            &mut result,
+            "compressed oplog buckets: {:?}",
+            self.compressed_oplog_buckets
+        );
+        let _ = writeln!(
+            &mut result,
+            "initial agent files bucket: {}",
+            self.initial_agent_files_bucket
+        );
+        let _ = writeln!(&mut result, "components bucket: {}", self.components_bucket);
+        let _ = writeln!(
+            &mut result,
+            "filesystem snapshots bucket: {}",
+            self.filesystem_snapshots_bucket
+        );
+
+        result
+    }
+}
+
+impl Default for GcsBlobStorageConfig {
+    fn default() -> Self {
+        Self {
+            retries: RetryConfig::max_attempts_3(),
+            object_prefix: "".to_string(),
+            namespace_prefixes: false,
+            credentials_path: None,
+            credentials_json: None,
+            endpoint_url: None,
+            skip_auth: None,
+            compilation_cache_bucket: "golem-compiled-components".to_string(),
+            custom_data_bucket: "custom-data".to_string(),
+            oplog_payload_bucket: "oplog-payload".to_string(),
+            compressed_oplog_buckets: vec!["oplog-archive-1".to_string()],
+            initial_agent_files_bucket: "golem-initial-agent-files".to_string(),
+            components_bucket: "component-store".to_string(),
+            filesystem_snapshots_bucket: "filesystem-snapshots".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalFileSystemBlobStorageConfig {
     /// The directory of the blobs. The whole tree below it must be on one volume: a write puts its
@@ -334,7 +481,7 @@ impl SafeDisplay for InMemoryBlobStorageConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlobStorageConfig, S3BlobStorageConfig};
+    use super::{BlobStorageConfig, GcsBlobStorageConfig, S3BlobStorageConfig};
     use figment::Figment;
     use figment::providers::{Format, Toml};
     use test_r::test;
@@ -355,6 +502,7 @@ mod tests {
         for config in [
             BlobStorageConfig::default(),
             BlobStorageConfig::default_s3(),
+            BlobStorageConfig::default_gcs(),
             BlobStorageConfig::default_in_memory(),
         ] {
             config.validate().unwrap();
@@ -430,6 +578,25 @@ mod tests {
         };
 
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn gcs_blob_storage_accepts_one_bucket_only_with_namespace_prefixes() {
+        let mut config = GcsBlobStorageConfig {
+            custom_data_bucket: "shared-bucket".to_string(),
+            filesystem_snapshots_bucket: "shared-bucket".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            BlobStorageConfig::Gcs(config.clone())
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("custom_data_bucket")
+        );
+
+        config.namespace_prefixes = true;
+        BlobStorageConfig::Gcs(config).validate().unwrap();
     }
 
     #[test]
